@@ -50,7 +50,7 @@ Commands run in the background, and their output streams into the Output pane, w
 |---|---|
 | `GitProjectManager-<version>-windows-setup.exe` | Windows installer (Start menu shortcut, optional desktop icon, uninstaller; no admin rights needed) |
 | `GitProjectManager-<version>-windows-portable.exe` | Windows single-file app, no install |
-| `git-project-manager_<version>_amd64.deb` | Debian/Ubuntu package (`sudo apt install ./git-project-manager_*.deb`) |
+| `git-project-manager_<version>_amd64.deb` | Debian/Ubuntu package (`sudo apt install ./git-project-manager_*.deb`). It shows up as installed in KDE Discover and GNOME Software, which can remove it |
 | `git-project-manager-<version>-linux-amd64` | Linux single-file app |
 
 You can also run the workflow by hand from the **Actions** tab. Its files then appear as downloads on the run page instead of in a release.
