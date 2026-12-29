@@ -613,6 +613,46 @@ def b_open_web(app, p):
     return None
 
 
+def b_cleanup(app, p):
+    app.cleanup_artifacts([p])
+    return None
+
+
+# ---- Actions artifacts: cleanup and storage
+CLEANUP_MODES = {
+    "Everything except the newest build": "keep_newest",
+    "All build artifacts": "all",
+    "Artifacts older than 7 days": 7,
+    "Artifacts older than 30 days": 30,
+}
+
+
+def list_live_artifacts(owner, repo, token):
+    """All build artifacts of a repository that still take up storage (expired ones are already gone)."""
+    arts = []
+    for page in range(1, 51):
+        data = github_api("GET", f"/repos/{owner}/{repo}/actions/artifacts?per_page=100&page={page}", token, timeout=20)
+        batch = data.get("artifacts", [])
+        arts += batch
+        if len(batch) < 100:
+            break
+    return [a for a in arts if not a.get("expired")]
+
+
+def artifacts_to_delete(arts, mode):
+    if mode == "all":
+        return list(arts)
+    if mode == "keep_newest":
+        if not arts:
+            return []
+        newest = max(arts, key=lambda a: a.get("created_at") or "")
+        keep_run = (newest.get("workflow_run") or {}).get("id")
+        return [a for a in arts if a is not newest and
+                (keep_run is None or (a.get("workflow_run") or {}).get("id") != keep_run)]
+    cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=mode)).isoformat()
+    return [a for a in arts if (a.get("created_at") or "").replace("Z", "+00:00") < cutoff]
+
+
 def status_summary(projects):
     """One line per project: uncommitted changes and how far ahead/behind GitHub it is."""
     lines = []
@@ -679,11 +719,13 @@ COMMANDS = {
     "clone":    dict(label="Clone",             desc="git clone — copy a repository from a URL", build=b_clone,
                      needs_repo=False, needs_project=False),
     "open_web": dict(label="Open on GitHub",    desc="Open the repository page in your browser", build=b_open_web),
-    "custom":   dict(label="Custom command…",   desc="Run any git command", build=b_custom, needs_repo=False),
+    "cleanup":  dict(label="Clean up artifacts", desc="Delete old GitHub Actions build artifacts to free storage",
+                     build=b_cleanup),
+    "custom":  dict(label="Custom command…",   desc="Run any git command", build=b_custom, needs_repo=False),
 }
 COMMAND_ORDER = list(COMMANDS)
 DEFAULT_VISIBLE = {"status", "add", "commit", "push", "pull", "branch", "switch",
-                   "tag", "release", "log", "remote", "custom"}
+                   "tag", "release", "log", "remote", "custom", "cleanup"}
 
 
 def normalize_buttons(buttons):
@@ -739,7 +781,8 @@ class FormDialog(tk.Toplevel):
                     v = tk.StringVar(value=f["default"])
                     if kind == "combo":
                         w = ttk.Combobox(body, textvariable=v, values=f.get("values", []),
-                                         width=f.get("width", 50), height=20)
+                                         width=f.get("width", 50), height=20,
+                                         state="readonly" if f.get("readonly") else "normal")
                         if f.get("first_word"):  # picking "v1.2.3   next patch…" leaves just "v1.2.3"
                             w.bind("<<ComboboxSelected>>", lambda e, v=v: v.set(first_word(v.get())))
                     else:
@@ -1360,6 +1403,10 @@ class App(tk.Tk):
         gm.add_checkbutton(label="Check all status at launch", variable=self.check_on_launch_var,
                            command=self._toggle_launch_check)
         gm.add_separator()
+        gm.add_command(label="Clean up artifacts on all projects…",
+                       command=lambda: self.cleanup_artifacts(self.config_data["projects"]))
+        gm.add_command(label="Check Actions storage", command=self.check_actions_storage)
+        gm.add_separator()
         gm.add_command(label="Command log…", command=lambda: LogViewer(self))
         m.add_cascade(label="Git", menu=gm)
         pm = tk.Menu(m, tearoff=False)
@@ -1724,6 +1771,7 @@ class App(tk.Tk):
             return
         self.busy = True
         self.status_var.set("Running…")
+        self.tabs.select(0)  # show the Output tab while commands run
         threading.Thread(target=self._worker, args=(project, steps, on_done, stop_on_error), daemon=True).start()
 
     def _worker(self, project, steps, on_done, stop_on_error=True):
@@ -1992,6 +2040,140 @@ class App(tk.Tk):
             steps.append(S(["git", "status", "-sb"], project=p))
         steps.append(S(func=lambda: status_summary(repos), label="summary of all projects"))
         self.run_steps(None, steps, lambda ok: self.refresh_header(), stop_on_error=False)
+
+    def _github_projects(self, projects):
+        """(project, owner, repo) for projects whose folder exists and has a GitHub 'origin'."""
+        out = []
+        for p in projects:
+            if Path(p["path"]).is_dir():
+                gh = parse_github(origin_url(p["path"]))
+                if gh:
+                    out.append((p, gh[0], gh[1]))
+        return out
+
+    def cleanup_artifacts(self, projects):
+        """Find build artifacts on GitHub, confirm, then delete them (one project or all of them)."""
+        if self.busy:
+            messagebox.showinfo(APP_NAME, "Please wait for the current command to finish.")
+            return
+        targets = self._github_projects(projects)
+        if not targets:
+            messagebox.showinfo(APP_NAME, "No project with a GitHub remote named 'origin' was found.")
+            return
+        token = try_github_token()
+        if not token:
+            messagebox.showerror(APP_NAME, "Deleting build artifacts needs your GitHub login.\n"
+                                 "Use 🔑 GitHub login… first.")
+            return
+        where = targets[0][0]["name"] if len(targets) == 1 else f"all {len(targets)} GitHub projects"
+        r = self.ask("Clean up build artifacts", [
+            F("mode", "Delete", next(iter(CLEANUP_MODES)), "combo", values=list(CLEANUP_MODES), readonly=True,
+              hint="Build artifacts are the files GitHub Actions keeps from each run (the zips in Downloads ▸ "
+                   "Build artifacts). Files attached to releases are never touched."),
+        ], intro=f"Free up GitHub Actions storage in {where}. You'll see what will be deleted before anything is.",
+            ok_text="Find artifacts")
+        if not r:
+            return
+        mode = CLEANUP_MODES.get(r["mode"], "keep_newest")
+        found = {}  # project path -> (project, owner, repo, artifacts to delete)
+
+        def scan(p, owner, repo):
+            arts = list_live_artifacts(owner, repo, token)
+            doomed = artifacts_to_delete(arts, mode)
+            found[p["path"]] = (p, owner, repo, doomed)
+            size = sum(a.get("size_in_bytes", 0) for a in doomed)
+            return (f"{len(arts)} artifact(s), {human_size(sum(a.get('size_in_bytes', 0) for a in arts))} — "
+                    f"{len(doomed)} to delete ({human_size(size)})")
+
+        steps = [S(func=lambda t=t: scan(*t), label="GitHub API: list build artifacts", project=t[0]) for t in targets]
+        self.run_steps(None, steps, lambda ok: self._confirm_cleanup(found, token), stop_on_error=False)
+
+    def _confirm_cleanup(self, found, token):
+        plan = [v for v in found.values() if v[3]]
+        if not plan:
+            self.console_write("\nNothing to delete — no build artifacts match.\n", "ok")
+            return
+        count = sum(len(v[3]) for v in plan)
+        size = sum(a.get("size_in_bytes", 0) for v in plan for a in v[3])
+        lines = "\n".join(f"  • {p['name']}: {len(d)} ({human_size(sum(a.get('size_in_bytes', 0) for a in d))})"
+                          for p, _, _, d in plan[:12])
+        if len(plan) > 12:
+            lines += f"\n  … and {len(plan) - 12} more projects"
+        if not messagebox.askyesno("Delete build artifacts?",
+                                   f"Delete {count} build artifact{'s' if count != 1 else ''} "
+                                   f"({human_size(size)}) from GitHub?\n\n{lines}\n\n"
+                                   "This can't be undone. Release files are not affected.",
+                                   icon="warning", default="no"):
+            self.console_write("\nCleanup cancelled — nothing was deleted.\n", "err")
+            return
+
+        def delete(owner, repo, arts):
+            freed, failed = 0, []
+            for a in arts:
+                try:
+                    github_api("DELETE", f"/repos/{owner}/{repo}/actions/artifacts/{a['id']}", token, timeout=20)
+                    freed += a.get("size_in_bytes", 0)
+                except RuntimeError as e:
+                    failed.append(f"{a.get('name')}: {e}")
+            if failed and len(failed) == len(arts):
+                raise RuntimeError("Nothing was deleted.\n" + "\n".join(failed[:5]))
+            msg = f"Deleted {len(arts) - len(failed)} artifact(s), freed {human_size(freed)}"
+            return msg + (f"\n{len(failed)} could not be deleted:\n" + "\n".join(failed[:5]) if failed else "")
+
+        steps = [S(func=lambda o=o, r=r, d=d: delete(o, r, d), project=p,
+                   label=f"GitHub API: delete {len(d)} build artifact(s)") for p, o, r, d in plan]
+
+        def done(ok):
+            self.downloads.loaded_for = None  # the Downloads tab reloads next time it's opened
+            self.console_write("\nGitHub can take 6–12 hours to show the lower storage on your billing page.\n", "ok")
+        self.run_steps(None, steps, done, stop_on_error=False)
+
+    def check_actions_storage(self):
+        """Artifact and cache storage for every GitHub project, biggest first."""
+        if self.busy:
+            messagebox.showinfo(APP_NAME, "Please wait for the current command to finish.")
+            return
+        targets = self._github_projects(self.config_data["projects"])
+        if not targets:
+            messagebox.showinfo(APP_NAME, "No project with a GitHub remote named 'origin' was found.")
+            return
+        token = try_github_token()
+        rows = []
+
+        def measure(p, owner, repo):
+            arts = list_live_artifacts(owner, repo, token)
+            asize = sum(a.get("size_in_bytes", 0) for a in arts)
+            try:
+                cache = github_api("GET", f"/repos/{owner}/{repo}/actions/cache/usage", token, timeout=20)
+            except RuntimeError:
+                cache = {}
+            csize = cache.get("active_caches_size_in_bytes", 0) or 0
+            ccount = cache.get("active_caches_count", 0) or 0
+            rows.append((p["name"], len(arts), asize, ccount, csize))
+            return f"artifacts: {len(arts)} · {human_size(asize)}    caches: {ccount} · {human_size(csize)}"
+
+        steps = [S(func=lambda t=t: measure(*t), label="GitHub API: Actions storage", project=t[0]) for t in targets]
+
+        def done(ok):
+            if not rows:
+                return
+            rows.sort(key=lambda r: r[2], reverse=True)
+            width = max(len(r[0]) for r in rows) + 2
+            out = ["", "Actions storage by project (biggest first)",
+                   f"{'Project'.ljust(width)}{'Artifacts':>18}{'Caches':>18}"]
+            for name, n, asz, cn, csz in rows:
+                out.append(f"{name.ljust(width)}{f'{n} · {human_size(asz)}':>18}{f'{cn} · {human_size(csz)}':>18}")
+            total_a, total_c = sum(r[2] for r in rows), sum(r[4] for r in rows)
+            out += [f"{'Total'.ljust(width)}{human_size(total_a):>18}{human_size(total_c):>18}",
+                    "Artifacts count toward your account's shared Actions/Packages storage; caches have their own "
+                    "allowance per repository.",
+                    "Account totals: https://github.com/settings/billing", ""]
+            self.console_write("\n".join(out), "proj")
+            if total_a:
+                Toast(self, "Actions storage", f"{human_size(total_a)} in build artifacts across "
+                      f"{sum(1 for r in rows if r[2])} project(s).", "info",
+                      action=("Clean up…", lambda: self.cleanup_artifacts(self.config_data["projects"])))
+        self.run_steps(None, steps, done, stop_on_error=False)
 
     def _toggle_launch_check(self):
         self.config_data["check_on_launch"] = bool(self.check_on_launch_var.get())
